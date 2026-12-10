@@ -1,0 +1,64 @@
+name: Step 1 - Symbian SDK & MKSC Inspect
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install symbian-platform & Inspect CLI
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install symbian-platform
+          {
+            echo "=== SYMBIAN HELP ==="
+            symbian --help || true
+            echo "=== SYMBIAN DOCTOR ==="
+            symbian doctor || true
+            echo "=== SYMBIAN SDK HELP ==="
+            symbian sdk --help || true
+            echo "=== SYMBIAN INIT HELP ==="
+            symbian init --help || true
+            echo "=== SYMBIAN APP HELP ==="
+            symbian app --help || true
+          } | tee report_sdk.txt
+
+      - name: Check symbian-platform SDK Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "=== SYMBIAN RELEASES ==="
+            gh release list -R hpnkv/symbian-platform --limit 5 || true
+            echo "=== LATEST ASSETS ==="
+            gh release view -R hpnkv/symbian-platform --json tagName,assets --jq '.tagName, (.assets[].name)' || true
+          } | tee -a report_sdk.txt
+
+      - name: Inspect arcanite24/mksc-neo
+        run: |
+          git clone --depth 1 https://github.com/arcanite24/mksc-neo.git mksc-neo
+          {
+            echo "=== MKSC PORTABLE FILES ==="
+            find mksc-neo/portable -maxdepth 3 -not -path '*/.*' | sort
+            echo "=== MKSC PORTABLE CMakeLists.txt ==="
+            cat mksc-neo/portable/CMakeLists.txt || true
+          } | tee report_mksc.txt
+
+      - name: Upload Inspection Reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: step1-reports
+          path: |
+            report_sdk.txt
+            report_mksc.txt
