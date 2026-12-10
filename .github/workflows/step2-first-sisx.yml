@@ -1,0 +1,104 @@
+name: Step 2 - First E72 SISX & API Inspect
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/step2-first-sisx.yml'
+
+jobs:
+  build-test-sisx:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python & Host Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld clang cmake ninja-build
+          python3 -m pip install --upgrade pip
+          pip install symbian-platform
+
+      - name: Download Symbian SDK v0.3.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/symbian-downloads" "$HOME/symbian-sdk" "$HOME/symbian-host"
+          gh release download v0.3.0 -R hpnkv/symbian-platform \
+            -p "symbian-sdk-0.3.0-linux-x86_64.tar.gz" \
+            -p "symbian-host-0.3.0-linux-x86_64.tar.gz" \
+            -D "$HOME/symbian-downloads"
+          tar -xzf "$HOME/symbian-downloads/symbian-sdk-0.3.0-linux-x86_64.tar.gz" -C "$HOME/symbian-sdk"
+          tar -xzf "$HOME/symbian-downloads/symbian-host-0.3.0-linux-x86_64.tar.gz" -C "$HOME/symbian-host"
+          {
+            echo "=== SDK TREE (depth 3) ==="
+            find "$HOME/symbian-sdk" -maxdepth 3 | sort
+            echo "=== HOST TREE (depth 3) ==="
+            find "$HOME/symbian-host" -maxdepth 3 | sort
+          } | tee step2_report.txt
+
+      - name: Init & Build First ARMv6 App
+        run: |
+          HOST_BINS=$(find "$HOME/symbian-host" -type d -name bin | tr '\n' ':')
+          export PATH="${HOST_BINS}${PATH}"
+          SDK_JSON=$(find "$HOME/symbian-sdk" -name "sdk.json" | head -n 1)
+          echo "Using SDK_JSON=$SDK_JSON" | tee -a step2_report.txt
+
+          symbian doctor | tee -a step2_report.txt || true
+          symbian package --help | tee -a step2_report.txt || true
+          symbian signing --help | tee -a step2_report.txt || true
+
+          if [ -n "$SDK_JSON" ]; then
+            symbian init hello_e72 \
+              --sdk "$SDK_JSON" \
+              --name "MKSCTest" \
+              --architecture armv6 \
+              --uid3 0xE7200001 \
+              --ide none \
+              --non-interactive 2>&1 | tee -a step2_report.txt || true
+          fi
+
+          {
+            echo "=== HELLO_E72 FILES ==="
+            find hello_e72 -maxdepth 4 -not -path '*/.git/*' 2>/dev/null | sort || true
+            echo "=== HELLO_E72 CMakeLists.txt ==="
+            cat hello_e72/CMakeLists.txt 2>/dev/null || true
+            echo "=== HELLO_E72 SOURCE FILES ==="
+            for f in $(find hello_e72 -maxdepth 3 \( -name "*.cpp" -o -name "*.h" -o -name "*.json" -o -name "*.cmake" \) ! -path "*/build/*" 2>/dev/null | sort); do
+              echo "--- $f ---"
+              head -n 120 "$f"
+            done
+          } | tee -a step2_report.txt
+
+          mkdir -p out_artifacts
+          find hello_e72 -type f \( -name "*.sis" -o -name "*.sisx" -o -name "*.exe" \) -exec cp {} out_artifacts/ \; 2>/dev/null || true
+          ls -la out_artifacts | tee -a step2_report.txt
+
+      - name: Inspect SDK Headers & MKSC Software Frame API
+        run: |
+          {
+            echo "=== SDK INCLUDE CHECK ==="
+            find "$HOME/symbian-sdk" -type f \( -name "stdio.h" -o -name "stdlib.h" -o -name "math.h" -o -name "w32std.h" -o -name "coecntrl.h" -o -name "aknapp.h" -o -name "mdaaudiooutputstream.h" -o -name "e32std.h" -o -name "fbs.h" \) | sort
+            echo "=== SDK LIBS ==="
+            find "$HOME/symbian-sdk" -type f \( -name "*.a" -o -name "*.lib" -o -name "*.dso" \) | head -n 80 | sort
+          } | tee -a step2_report.txt
+
+          git clone --depth 1 https://github.com/arcanite24/mksc-neo.git mksc-neo
+          {
+            echo "=== MKSC software_frame.h ==="
+            cat mksc-neo/portable/platform/software_frame.h || true
+            echo "=== MKSC race_scene_renderer.h ==="
+            cat mksc-neo/portable/platform/race_scene_renderer.h || true
+            echo "=== MKSC main.c (first 120 lines) ==="
+            head -n 120 mksc-neo/portable/platform/main.c || true
+          } | tee step2_mksc_api.txt
+
+      - name: Upload Artifacts (SISX + Reports)
+        uses: actions/upload-artifact@v4
+        with:
+          name: step2-outputs
+          path: |
+            step2_report.txt
+            step2_mksc_api.txt
+            out_artifacts/
