@@ -1,0 +1,296 @@
+name: Step 4 - E72 S60v3 Compat Test (LegacyEka2 & SDL3)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/step4-e72-compat-test.yml'
+
+jobs:
+  build-compat-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python & symbian-platform
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install symbian-platform
+
+      - name: Download Symbian SDK v0.3.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/symbian-downloads" "$HOME/symbian-sdk"
+          gh release download v0.3.0 -R hpnkv/symbian-platform \
+            -p "symbian-sdk-0.3.0-linux-x86_64.tar.gz" \
+            -D "$HOME/symbian-downloads"
+          tar -xzf "$HOME/symbian-downloads/symbian-sdk-0.3.0-linux-x86_64.tar.gz" -C "$HOME/symbian-sdk"
+
+      - name: Build Test A (e72_legacy - ARMv5T LegacyEka2, No OpenC)
+        run: |
+          export PATH="$HOME/symbian-sdk/bin:$HOME/symbian-sdk/host/bin:$PATH"
+          symbian app build --help 2>&1 | tee step4_report.txt || true
+          symbian inspect --help 2>&1 | tee -a step4_report.txt || true
+
+          symbian init e72_legacy \
+            --sdk "$HOME/symbian-sdk/sdk.json" \
+            --name e72_legacy \
+            --architecture armv5t \
+            --uid3 0xE7200002 \
+            --ide none \
+            --non-interactive \
+            --no-build 2>&1 | tee -a step4_report.txt
+
+          cat << 'EOF' > e72_legacy/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.28)
+          project(e72_legacy LANGUAGES C CXX ASM)
+          set(SYMBIAN_RUNTIME_LEGACY_EKA2 ON CACHE BOOL "Older EKA2 S60v3 runtime" FORCE)
+          include(SymbianApp)
+          symbian_add_executable(e72_legacy app.cc)
+          target_link_libraries(e72_legacy PRIVATE
+            Symbian::LegacyEka2
+            Symbian::WindowServer
+            Symbian::Gdi)
+          EOF
+
+          cat << 'EOF' > e72_legacy/app.cc
+          #include <w32std.h>
+
+          namespace {
+
+          void DrawChecker(CWindowGc* gc, TSize size, int phase) {
+            gc->SetPenStyle(CGraphicsContext::ENullPen);
+            gc->SetBrushStyle(CGraphicsContext::ESolidBrush);
+            const int tile = 32;
+            for (int y = 0; y < size.iHeight; y += tile) {
+              for (int x = 0; x < size.iWidth; x += tile) {
+                const int idx = ((x / tile) + (y / tile) + phase) & 3;
+                TRgb color(0x00202020);
+                if (idx == 0) color = TRgb(0x00e62e2d);
+                else if (idx == 1) color = TRgb(0x00ffffff);
+                else if (idx == 2) color = TRgb(0x001f6feb);
+                else color = TRgb(0x00f5c518);
+                gc->SetBrushColor(color);
+                gc->DrawRect(TRect(x, y, x + tile, y + tile));
+              }
+            }
+          }
+
+          TInt RunApp(RWsSession* session, CWsScreenDevice* screen, CWindowGc* gc) {
+            const TSize size = screen->SizeInPixels();
+            RWindowGroup group(*session);
+            TInt err = group.Construct(1, ETrue);
+            if (err != KErrNone) return err;
+
+            RWindow window(*session);
+            err = window.Construct(group, 2);
+            if (err != KErrNone) {
+              group.Close();
+              return err;
+            }
+
+            group.SetOrdinalPosition(0);
+            window.SetExtent(TPoint(0, 0), size);
+            window.SetVisible(ETrue);
+            window.Activate();
+
+            TRequestStatus events;
+            TRequestStatus redraws;
+            session->EventReady(&events);
+            session->RedrawReady(&redraws);
+            window.Invalidate();
+            session->Flush();
+
+            int phase = 0;
+            bool running = true;
+            while (running) {
+              User::WaitForRequest(events, redraws);
+              if (events != KRequestPending) {
+                if (events.Int() != KErrNone) {
+                  err = events.Int();
+                  break;
+                }
+                TWsEvent ev;
+                session->GetEvent(ev);
+                if (ev.Type() == EEventWindowClose) {
+                  running = false;
+                } else if (ev.Type() == EEventKey) {
+                  const TUint code = ev.Key()->iCode;
+                  if (code == EKeyEscape || code == EKeyDevice1 || code == EKeyBackspace) {
+                    running = false;
+                  } else {
+                    ++phase;
+                    window.Invalidate();
+                  }
+                }
+                if (running) session->EventReady(&events);
+              }
+              if (redraws != KRequestPending) {
+                if (redraws.Int() != KErrNone) {
+                  err = redraws.Int();
+                  break;
+                }
+                TWsRedrawEvent rd;
+                session->GetRedraw(rd);
+                if (rd.Handle() == 2) {
+                  window.BeginRedraw(rd.Rect());
+                  gc->Activate(window);
+                  DrawChecker(gc, size, phase);
+                  gc->Deactivate();
+                  window.EndRedraw();
+                }
+                if (running) session->RedrawReady(&redraws);
+              }
+              session->Flush();
+            }
+
+            session->EventReadyCancel();
+            session->RedrawReadyCancel();
+            if (events == KRequestPending) User::WaitForRequest(events);
+            if (redraws == KRequestPending) User::WaitForRequest(redraws);
+            window.Close();
+            group.Close();
+            session->Flush();
+            return err;
+          }
+
+          }  // namespace
+
+          int main() {
+            RWsSession session;
+            TInt err = session.Connect();
+            if (err != KErrNone) return err;
+            {
+              CWsScreenDevice screen(session);
+              err = screen.Construct();
+              if (err == KErrNone) {
+                CWindowGc gc(&screen);
+                err = gc.Construct();
+                if (err == KErrNone) {
+                  err = RunApp(&session, &screen, &gc);
+                }
+              }
+            }
+            session.Close();
+            return err;
+          }
+          EOF
+
+          echo "=== BUILDING e72_legacy ===" | tee -a step4_report.txt
+          (cd e72_legacy && symbian app build) 2>&1 | tee -a step4_report.txt || true
+
+          mkdir -p out_artifacts
+          LEGACY_EXE=$(find e72_legacy -type f -name "e72_legacy.exe" | head -n 1)
+          if [ -n "$LEGACY_EXE" ]; then
+            echo "=== INSPECT e72_legacy.exe ===" | tee -a step4_report.txt
+            symbian inspect "$LEGACY_EXE" 2>&1 | tee -a step4_report.txt || true
+            symbian package --project e72_legacy --artifact "$LEGACY_EXE" --output out_artifacts 2>&1 | tee -a step4_report.txt || true
+          fi
+
+      - name: Build Test B (e72_sdl3 - ARMv5T PortableSdl3)
+        run: |
+          export PATH="$HOME/symbian-sdk/bin:$HOME/symbian-sdk/host/bin:$PATH"
+
+          symbian init e72_sdl3 \
+            --sdk "$HOME/symbian-sdk/sdk.json" \
+            --name e72_sdl3 \
+            --architecture armv5t \
+            --uid3 0xE7200003 \
+            --ide none \
+            --non-interactive \
+            --no-build 2>&1 | tee -a step4_report.txt
+
+          cat << 'EOF' > e72_sdl3/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.28)
+          project(e72_sdl3 LANGUAGES C CXX ASM)
+          set(SYMBIAN_ENABLE_ABSEIL_STATUS ON CACHE BOOL "Needed for Display/SDL3" FORCE)
+          include(SymbianApp)
+          symbian_add_executable(e72_sdl3 app.cc)
+          target_link_libraries(e72_sdl3 PRIVATE Symbian::PortableSdl3)
+          EOF
+
+          cat << 'EOF' > e72_sdl3/app.cc
+          #include <SDL3/SDL.h>
+
+          int main() {
+            if (!SDL_Init(SDL_INIT_VIDEO)) {
+              return -1;
+            }
+            SDL_Window* win = SDL_CreateWindow("MKSC SDL3", 320, 240, 0);
+            if (!win) {
+              SDL_Quit();
+              return -2;
+            }
+            SDL_Renderer* ren = SDL_CreateRenderer(win, "software");
+            if (!ren) {
+              SDL_DestroyWindow(win);
+              SDL_Quit();
+              return -3;
+            }
+
+            bool running = true;
+            float x = 20.0f;
+            float vx = 3.0f;
+            while (running) {
+              SDL_Event ev;
+              while (SDL_PollEvent(&ev)) {
+                if (ev.type == SDL_EVENT_QUIT) {
+                  running = false;
+                } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                  if (ev.key.key == SDLK_ESCAPE || ev.key.key == SDLK_BACKSPACE) {
+                    running = false;
+                  }
+                }
+              }
+              x += vx;
+              if (x < 0.0f || x > 260.0f) vx = -vx;
+
+              SDL_SetRenderDrawColor(ren, 20, 40, 120, 255);
+              SDL_RenderClear(ren);
+              SDL_FRect box = {x, 90.0f, 60.0f, 60.0f};
+              SDL_SetRenderDrawColor(ren, 230, 45, 45, 255);
+              SDL_RenderFillRect(ren, &box);
+              SDL_RenderPresent(ren);
+              SDL_Delay(16);
+            }
+
+            SDL_DestroyRenderer(ren);
+            SDL_DestroyWindow(win);
+            SDL_Quit();
+            return 0;
+          }
+          EOF
+
+          echo "=== BUILDING e72_sdl3 ===" | tee -a step4_report.txt
+          (cd e72_sdl3 && symbian app build) 2>&1 | tee -a step4_report.txt || true
+
+          SDL_EXE=$(find e72_sdl3 -type f -name "e72_sdl3.exe" | head -n 1)
+          if [ -n "$SDL_EXE" ]; then
+            echo "=== INSPECT e72_sdl3.exe ===" | tee -a step4_report.txt
+            symbian inspect "$SDL_EXE" 2>&1 | tee -a step4_report.txt || true
+            symbian package --project e72_sdl3 --artifact "$SDL_EXE" --output out_artifacts 2>&1 | tee -a step4_report.txt || true
+          fi
+
+      - name: Inspect SDK Platform & Examples
+        run: |
+          {
+            echo "=== SymbianPlatform.cmake ==="
+            cat "$HOME/symbian-sdk/cmake/SymbianPlatform.cmake" || true
+            echo "=== bitmap_app_classic/CMakeLists.txt ==="
+            cat "$HOME/symbian-sdk/examples/bitmap_app_classic/CMakeLists.txt" || true
+            echo "=== audio_app_classic/CMakeLists.txt ==="
+            cat "$HOME/symbian-sdk/examples/audio_app_classic/CMakeLists.txt" || true
+            echo "=== out_artifacts ==="
+            ls -la out_artifacts || true
+          } > step4_sdk_extra.txt
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step4-outputs
+          path: |
+            step4_report.txt
+            step4_sdk_extra.txt
+            out_artifacts/
