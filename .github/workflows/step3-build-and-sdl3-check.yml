@@ -1,0 +1,91 @@
+name: Step 3 - Build Test SISX & Inspect SDL3
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/step3-build-and-sdl3-check.yml'
+
+jobs:
+  build-and-inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python & symbian-platform
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install symbian-platform
+
+      - name: Download Symbian SDK v0.3.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/symbian-downloads" "$HOME/symbian-sdk"
+          gh release download v0.3.0 -R hpnkv/symbian-platform \
+            -p "symbian-sdk-0.3.0-linux-x86_64.tar.gz" \
+            -D "$HOME/symbian-downloads"
+          tar -xzf "$HOME/symbian-downloads/symbian-sdk-0.3.0-linux-x86_64.tar.gz" -C "$HOME/symbian-sdk"
+
+      - name: Init, Build & Package First E72 App
+        run: |
+          export PATH="$HOME/symbian-sdk/bin:$HOME/symbian-sdk/host/bin:$PATH"
+          symbian init mksc_test \
+            --sdk "$HOME/symbian-sdk/sdk.json" \
+            --name mksc_test \
+            --architecture armv6 \
+            --uid3 0xE7200001 \
+            --ide none \
+            --non-interactive 2>&1 | tee step3_build.txt
+
+          echo "=== MKSC_TEST FILES ===" | tee -a step3_build.txt
+          find mksc_test -maxdepth 4 | sort | tee -a step3_build.txt
+
+          mkdir -p out_artifacts
+          find mksc_test -type f \( -name "*.sis" -o -name "*.sisx" -o -name "*.exe" \) -exec cp {} out_artifacts/ \; || true
+
+          if [ -z "$(ls -A out_artifacts/*.sis* 2>/dev/null)" ]; then
+            EXE_PATH=$(find mksc_test -type f -name "*.exe" | head -n 1)
+            echo "Found EXE: $EXE_PATH" | tee -a step3_build.txt
+            symbian signing create --help 2>&1 | tee -a step3_build.txt || true
+            if [ -n "$EXE_PATH" ]; then
+              symbian package --project mksc_test --artifact "$EXE_PATH" --output out_artifacts 2>&1 | tee -a step3_build.txt || true
+            fi
+          fi
+          ls -la out_artifacts | tee -a step3_build.txt
+
+      - name: Inspect SDK CMake, SDL3 & EKA2 Compatibility
+        run: |
+          {
+            echo "=== mksc_test/CMakeLists.txt ==="
+            cat mksc_test/CMakeLists.txt || true
+            echo "=== mksc_test/symbian.toml ==="
+            cat mksc_test/symbian.toml || true
+            echo "=== mksc_test source files ==="
+            for f in $(find mksc_test -maxdepth 2 \( -name "*.cc" -o -name "*.cpp" -o -name "*.h" \) | sort); do
+              echo "--- $f ---"
+              cat "$f"
+            done
+            echo "=== sdk.json ==="
+            cat "$HOME/symbian-sdk/sdk.json" || true
+            echo "=== SymbianPortable.cmake ==="
+            cat "$HOME/symbian-sdk/cmake/SymbianPortable.cmake" || true
+            echo "=== SymbianApp.cmake ==="
+            cat "$HOME/symbian-sdk/cmake/SymbianApp.cmake" || true
+            echo "=== include/symbian/sdl3 ==="
+            find "$HOME/symbian-sdk/include/symbian/sdl3" "$HOME/symbian-sdk/share/symbian/portable" -maxdepth 3 2>/dev/null | sort || true
+            for f in $(find "$HOME/symbian-sdk/include/symbian/sdl3" -type f 2>/dev/null | sort); do
+              echo "--- $f ---"
+              cat "$f"
+            done
+          } > step3_sdk_details.txt
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: step3-outputs
+          path: |
+            step3_build.txt
+            step3_sdk_details.txt
+            out_artifacts/
